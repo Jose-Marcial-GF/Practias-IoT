@@ -20,12 +20,104 @@
 #include <SPI.h>             
 #include <LoRa.h>
 #include <Arduino_PMIC.h>
+#include <Arduino.h>
+
+
+bool init_PMIC()
+{
+  bool error = false;
+  
+  if (!PMIC.begin()) {
+    Serial.println("ERROR: Failed to initialize PMIC!");
+    return false;
+  }
+
+  // Set the input current limit to 1 A and the overload input voltage to 3.88 V
+  if (!PMIC.setInputCurrentLimit(2.0)) { 
+    Serial.println("ERROR: PMIC.setInputCurrentLimit() failed!");
+    error = true;
+  }
+
+  if (!PMIC.setInputVoltageLimit(3.88)) {
+    Serial.println("ERROR: PMIC.setInputVoltageLimit() failed!");
+    error = true;
+  }
+
+  // set the minimum voltage used to feeding the module embed on Board
+  if (!PMIC.setMinimumSystemVoltage(3.5)) {
+    Serial.println("ERROR: PMIC.setMinimumSystemVoltage() failed!");
+    error = true;
+  }
+
+  // Set the desired charge voltage to 4.2 V
+  if (!PMIC.setChargeVoltage(4.2)) {
+    Serial.println("ERROR: PMIC.setChargeVoltage() failed!");
+    error = true;
+  }
+
+  // Set the charge current to 375 mA
+  // the charge current should be defined as maximum at (C for hour)/2h
+  // to avoid battery explosion (for example for a 750 mAh battery set to 0.375 A)
+  if (!PMIC.setChargeCurrent(0.375)) {
+    Serial.println("ERROR: PMIC.setChargeCurrent() failed!");
+    error = true;
+  }
+
+  if (!PMIC.enableCharge()) {
+    Serial.println("ERROR: PMIC.enableCharge() failed!");
+    error = true;
+  }
+  delay(1000);
+  
+   int chargeStatus = PMIC.chargeStatus();
+  switch(chargeStatus) {
+    case NOT_CHARGING:
+      Serial.println("Charge status: Not charging");
+      break;
+
+    case PRE_CHARGING:
+      Serial.println("Charge status: Pre charging");
+      break;
+
+    case FAST_CHARGING:
+      Serial.println("Charge status: Fast charging");
+      break;
+
+    case CHARGE_TERMINATION_DONE:
+      Serial.println("Charge status: Charge termination done");
+  }
+
+  Serial.print("Battery is connected: ");
+  if (PMIC.isBattConnected()) Serial.println("Yes");
+  else Serial.println("No");
+
+  Serial.print("Power is good: ");
+  if (PMIC.isPowerGood()) Serial.println("Yes");
+  else Serial.println("No");
+
+  Serial.print("Charge current (A): ");
+  Serial.println(PMIC.getChargeCurrent(),2);
+
+  Serial.print("Charge voltage (V): ");
+  Serial.println(PMIC.getChargeVoltage(), 2);
+
+  Serial.print("Minimum system voltage(V): ");
+  Serial.println(PMIC.getMinimumSystemVoltage(),2);
+
+  Serial.print("Battery voltage is below minimum system voltage: ");
+  if (!PMIC.canRunOnBattery()) Serial.println("No");
+  else Serial.println("Yes");
+  
+  if (error) return false;
+  else return true;
+}
+
 
 #define TX_LAPSE_MS          10000
 
 // NOTA: Ajustar estas variables 
-const uint8_t localAddress = 0xB0;     // Dirección de este dispositivo
-uint8_t destination = 0xFF;            // Dirección de destino, 0xFF es la dirección de broadcast
+const uint8_t localAddress = 0xA2;     // Dirección de este dispositivo
+uint8_t destination = 0xA3;            // Dirección de destino, 0xFF es la dirección de broadcast
 
 volatile bool txDoneFlag = true;       // Flag para indicar cuando ha finalizado una transmisión
 volatile bool transmitting = false;
@@ -45,6 +137,119 @@ LoRaConfig_t thisNodeConf   = { 6, 10, 5, 2};
 LoRaConfig_t remoteNodeConf = { 0,  0, 0, 0};
 int remoteRSSI = 0;
 float remoteSNR = 0;
+// --------------------------------------------------------------------
+// Sending message function
+// --------------------------------------------------------------------
+void sendMessage(uint8_t* payload, uint8_t payloadLength, uint16_t msgCount) 
+{
+  while(!LoRa.beginPacket()) {            // Comenzamos el empaquetado del mensaje
+    delay(10);                            // 
+  }
+  LoRa.write(destination);                // Añadimos el ID del destinatario
+  LoRa.write(localAddress);               // Añadimos el ID del remitente
+  LoRa.write((uint8_t)(msgCount >> 7));   // Añadimos el Id del mensaje (MSB primero)
+  LoRa.write((uint8_t)(msgCount & 0xFF)); 
+  LoRa.write(payloadLength);              // Añadimos la longitud en bytes del mensaje
+  LoRa.write(payload, (size_t)payloadLength); // Añadimos el mensaje/payload 
+  LoRa.endPacket(true);                   // Finalizamos el paquete, pero no esperamos a
+                                          // finalice su transmisión
+}
+
+
+// --------------------------------------------------------------------
+// Receiving message function
+// --------------------------------------------------------------------
+
+void TxFinished()
+{
+  txDoneFlag = true;
+}
+
+void printBinaryPayload(uint8_t * payload, uint8_t payloadLength)
+{
+  for (int i = 0; i < payloadLength; i++) {
+    Serial.print((payload[i] & 0xF0) >> 4, HEX);
+    Serial.print(payload[i] & 0x0F, HEX);
+    Serial.print(" ");
+  }
+}
+void onReceive(int packetSize) 
+{
+  if (transmitting && !txDoneFlag) txDoneFlag = true;
+  
+  if (packetSize == 0) return;          // Si no hay mensajes, retornamos
+
+  // Leemos los primeros bytes del mensaje
+  uint8_t buffer[10];                   // Buffer para almacenar el mensaje
+  int recipient = LoRa.read();          // Dirección del destinatario
+  uint8_t sender = LoRa.read();         // Dirección del remitente
+                                        // msg ID (High Byte first)
+  uint16_t incomingMsgId = ((uint16_t)LoRa.read() << 7) | 
+                            (uint16_t)LoRa.read();
+  
+  uint8_t incomingLength = LoRa.read(); // Longitud en bytes del mensaje
+  
+  uint8_t receivedBytes = 0;            // Leemos el mensaje byte a byte
+  while (LoRa.available() && (receivedBytes < uint8_t(sizeof(buffer)-1))) {            
+    buffer[receivedBytes++] = (char)LoRa.read();
+  }
+  
+  if (incomingLength != receivedBytes) {// Verificamos la longitud del mensaje
+    Serial.print("Receiving error: declared message length " + String(incomingLength));
+    Serial.println(" does not match length " + String(receivedBytes));
+    return;                             
+  }
+
+  // Verificamos si se trata de un mensaje en broadcast o es un mensaje
+  // dirigido específicamente a este dispositivo.
+  // Nótese que este mecanismo es complementario al uso de la misma
+  // SyncWord y solo tiene sentido si hay más de dos receptores activos
+  // compartiendo la misma palabra de sincronización
+  if ((recipient & localAddress) != localAddress ) {
+    Serial.println("Receiving error: This message is not for me.");
+    return;
+  }
+
+  // Imprimimos los detalles del mensaje recibido
+  Serial.println("Received from: 0x" + String(sender, HEX));
+  Serial.println("Sent to: 0x" + String(recipient, HEX));
+  Serial.println("Message ID: " + String(incomingMsgId));
+  Serial.println("Payload length: " + String(incomingLength));
+  Serial.print("Payload: ");
+  printBinaryPayload(buffer, receivedBytes);
+  Serial.print("\nRSSI: " + String(LoRa.packetRssi()));
+  Serial.print(" dBm\nSNR: " + String(LoRa.packetSnr()));
+  Serial.println(" dB");
+
+  // Actualizamos remoteNodeConf y lo mostramos
+  if (receivedBytes == 4) {
+    remoteNodeConf.bandwidth_index = buffer[0] >> 4;
+    remoteNodeConf.spreadingFactor = 6 + ((buffer[0] & 0x0F) >> 1);
+    remoteNodeConf.codingRate = 5 + (buffer[1] >> 6);
+    remoteNodeConf.txPower = 2 + ((buffer[1] & 0x3F) >> 1);
+    remoteRSSI = -int(buffer[2]) / 2.0f;
+    remoteSNR  =  int(buffer[3]) - 148;
+  
+    Serial.print("Remote config: BW: ");
+    Serial.print(bandwidth_kHz[remoteNodeConf.bandwidth_index]);
+    Serial.print(" kHz, SPF: ");
+    Serial.print(remoteNodeConf.spreadingFactor);
+    Serial.print(", CR: ");
+    Serial.print(remoteNodeConf.codingRate);
+    Serial.print(", TxPwr: ");
+    Serial.print(remoteNodeConf.txPower);
+    Serial.print(" dBm, RSSI: ");
+    Serial.print(remoteRSSI);
+    Serial.print(" dBm, SNR: ");
+    Serial.print(remoteSNR,1);
+    Serial.println(" dB\n");
+  }
+  else {
+    Serial.print("Unexpected payload size: ");
+    Serial.print(receivedBytes);
+    Serial.println(" bytes\n");
+  }
+}
 
 // --------------------------------------------------------------------
 // Setup function
@@ -177,115 +382,4 @@ void loop()
   }
 }
 
-// --------------------------------------------------------------------
-// Sending message function
-// --------------------------------------------------------------------
-void sendMessage(uint8_t* payload, uint8_t payloadLength, uint16_t msgCount) 
-{
-  while(!LoRa.beginPacket()) {            // Comenzamos el empaquetado del mensaje
-    delay(10);                            // 
-  }
-  LoRa.write(destination);                // Añadimos el ID del destinatario
-  LoRa.write(localAddress);               // Añadimos el ID del remitente
-  LoRa.write((uint8_t)(msgCount >> 7));   // Añadimos el Id del mensaje (MSB primero)
-  LoRa.write((uint8_t)(msgCount & 0xFF)); 
-  LoRa.write(payloadLength);              // Añadimos la longitud en bytes del mensaje
-  LoRa.write(payload, (size_t)payloadLength); // Añadimos el mensaje/payload 
-  LoRa.endPacket(true);                   // Finalizamos el paquete, pero no esperamos a
-                                          // finalice su transmisión
-}
 
-// --------------------------------------------------------------------
-// Receiving message function
-// --------------------------------------------------------------------
-void onReceive(int packetSize) 
-{
-  if (transmitting && !txDoneFlag) txDoneFlag = true;
-  
-  if (packetSize == 0) return;          // Si no hay mensajes, retornamos
-
-  // Leemos los primeros bytes del mensaje
-  uint8_t buffer[10];                   // Buffer para almacenar el mensaje
-  int recipient = LoRa.read();          // Dirección del destinatario
-  uint8_t sender = LoRa.read();         // Dirección del remitente
-                                        // msg ID (High Byte first)
-  uint16_t incomingMsgId = ((uint16_t)LoRa.read() << 7) | 
-                            (uint16_t)LoRa.read();
-  
-  uint8_t incomingLength = LoRa.read(); // Longitud en bytes del mensaje
-  
-  uint8_t receivedBytes = 0;            // Leemos el mensaje byte a byte
-  while (LoRa.available() && (receivedBytes < uint8_t(sizeof(buffer)-1))) {            
-    buffer[receivedBytes++] = (char)LoRa.read();
-  }
-  
-  if (incomingLength != receivedBytes) {// Verificamos la longitud del mensaje
-    Serial.print("Receiving error: declared message length " + String(incomingLength));
-    Serial.println(" does not match length " + String(receivedBytes));
-    return;                             
-  }
-
-  // Verificamos si se trata de un mensaje en broadcast o es un mensaje
-  // dirigido específicamente a este dispositivo.
-  // Nótese que este mecanismo es complementario al uso de la misma
-  // SyncWord y solo tiene sentido si hay más de dos receptores activos
-  // compartiendo la misma palabra de sincronización
-  if ((recipient & localAddress) != localAddress ) {
-    Serial.println("Receiving error: This message is not for me.");
-    return;
-  }
-
-  // Imprimimos los detalles del mensaje recibido
-  Serial.println("Received from: 0x" + String(sender, HEX));
-  Serial.println("Sent to: 0x" + String(recipient, HEX));
-  Serial.println("Message ID: " + String(incomingMsgId));
-  Serial.println("Payload length: " + String(incomingLength));
-  Serial.print("Payload: ");
-  printBinaryPayload(buffer, receivedBytes);
-  Serial.print("\nRSSI: " + String(LoRa.packetRssi()));
-  Serial.print(" dBm\nSNR: " + String(LoRa.packetSnr()));
-  Serial.println(" dB");
-
-  // Actualizamos remoteNodeConf y lo mostramos
-  if (receivedBytes == 4) {
-    remoteNodeConf.bandwidth_index = buffer[0] >> 4;
-    remoteNodeConf.spreadingFactor = 6 + ((buffer[0] & 0x0F) >> 1);
-    remoteNodeConf.codingRate = 5 + (buffer[1] >> 6);
-    remoteNodeConf.txPower = 2 + ((buffer[1] & 0x3F) >> 1);
-    remoteRSSI = -int(buffer[2]) / 2.0f;
-    remoteSNR  =  int(buffer[3]) - 148;
-  
-    Serial.print("Remote config: BW: ");
-    Serial.print(bandwidth_kHz[remoteNodeConf.bandwidth_index]);
-    Serial.print(" kHz, SPF: ");
-    Serial.print(remoteNodeConf.spreadingFactor);
-    Serial.print(", CR: ");
-    Serial.print(remoteNodeConf.codingRate);
-    Serial.print(", TxPwr: ");
-    Serial.print(remoteNodeConf.txPower);
-    Serial.print(" dBm, RSSI: ");
-    Serial.print(remoteRSSI);
-    Serial.print(" dBm, SNR: ");
-    Serial.print(remoteSNR,1);
-    Serial.println(" dB\n");
-  }
-  else {
-    Serial.print("Unexpected payload size: ");
-    Serial.print(receivedBytes);
-    Serial.println(" bytes\n");
-  }
-}
-
-void TxFinished()
-{
-  txDoneFlag = true;
-}
-
-void printBinaryPayload(uint8_t * payload, uint8_t payloadLength)
-{
-  for (int i = 0; i < payloadLength; i++) {
-    Serial.print((payload[i] & 0xF0) >> 4, HEX);
-    Serial.print(payload[i] & 0x0F, HEX);
-    Serial.print(" ");
-  }
-}
